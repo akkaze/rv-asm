@@ -3,8 +3,8 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rv-asm"
-version = "0.1.0"
+name = "pyrvasm"
+version = "0.1.1"
 description = "Pure Python RV32IM/RVV assembler and ELF32 writer"
 readme = {text = "A pure Python RISC-V assembler for RV32IM and the e32,m1 integer vector subset. Provides in-memory assembly, ELF32 output, pyelftools verification, and the rv-asm command.", content-type = "text/plain"}
 requires-python = ">=3.10"

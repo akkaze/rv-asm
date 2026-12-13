@@ -1,9 +1,11 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from rv_asm import encoder
+from rv_asm import encoder, pseudo
 from rv_asm.elf import write_elf
+from rv_asm.pseudo import INVERTED_BRANCHES, Pseudo
 from rv_asm.source import SourceError, parse_source
+from rv_asm.opcode import Opcode
 
 TEXT_BASE = 0x11000
 DATA_BASE = 0x20000
@@ -83,10 +85,10 @@ def _layout(parsed, text_base):
 
 def _instruction_words(line):
     mnemonic, operands = _split_instruction(line)
-    if mnemonic == 'li':
+    if mnemonic is Pseudo.LI:
         _expect(mnemonic, operands, 2)
         return _li_words(encoder.immediate(operands[1]))
-    if mnemonic == 'la':
+    if mnemonic is Pseudo.LA:
         _expect(mnemonic, operands, 2)
         return 2
     return 1
@@ -105,7 +107,7 @@ def _encode_text(parsed, labels):
             continue
         if item.kind == 'align':
             for _ in range(item.size // WORD_BYTES):
-                words.append(encoder.encode_i_op('addi', 'x0', 'x0', 0))
+                words.append(encoder.encode_i_op(Opcode.ADDI, 'x0', 'x0', 0))
             address = item.address + item.size
             continue
         if address is None:
@@ -121,52 +123,49 @@ def _encode_text(parsed, labels):
 
 def _expand(line, address, labels):
     mnemonic, operands = _split_instruction(line)
-    if mnemonic == 'li':
+    if mnemonic is Pseudo.LI:
         _expect(mnemonic, operands, 2)
         return _load_immediate(operands[0], encoder.immediate(operands[1]))
-    if mnemonic == 'la':
+    if mnemonic is Pseudo.LA:
         _expect(mnemonic, operands, 2)
         return _load_immediate(operands[0], _label(operands[1], labels),
                                force_two=True)
-    if mnemonic == 'mv':
+    if mnemonic is Pseudo.MV:
         _expect(mnemonic, operands, 2)
-        return [('addi', [operands[0], operands[1], '0'])]
-    if mnemonic == 'bnez':
+        return [(Opcode.ADDI, [operands[0], operands[1], '0'])]
+    if mnemonic is Pseudo.BNEZ:
         _expect(mnemonic, operands, 2)
-        return [('bne', [operands[0], 'x0', operands[1]])]
-    if mnemonic == 'beqz':
+        return [(Opcode.BNE, [operands[0], 'x0', operands[1]])]
+    if mnemonic is Pseudo.BEQZ:
         _expect(mnemonic, operands, 2)
-        return [('beq', [operands[0], 'x0', operands[1]])]
-    if mnemonic == 'j':
+        return [(Opcode.BEQ, [operands[0], 'x0', operands[1]])]
+    if mnemonic is Pseudo.J:
         _expect(mnemonic, operands, 1)
-        return [('jal', ['x0', operands[0]])]
-    if mnemonic == 'jal':
-        if len(operands) == 1:
-            return [('jal', ['x1', operands[0]])]
-        return [(mnemonic, operands)]
-    if mnemonic == 'nop':
+        return [(Opcode.JAL, ['x0', operands[0]])]
+    if mnemonic is Pseudo.NOP:
         _expect(mnemonic, operands, 0)
-        return [('addi', ['x0', 'x0', '0'])]
-    if mnemonic == 'not':
+        return [(Opcode.ADDI, ['x0', 'x0', '0'])]
+    if mnemonic is Pseudo.NOT:
         _expect(mnemonic, operands, 2)
-        return [('xori', [operands[0], operands[1], '-1'])]
-    if mnemonic == 'neg':
+        return [(Opcode.XORI, [operands[0], operands[1], '-1'])]
+    if mnemonic is Pseudo.NEG:
         _expect(mnemonic, operands, 2)
-        return [('sub', [operands[0], 'x0', operands[1]])]
-    if mnemonic == 'ret':
+        return [(Opcode.SUB, [operands[0], 'x0', operands[1]])]
+    if mnemonic is Pseudo.RET:
         _expect(mnemonic, operands, 0)
-        return [('jalr', ['x0', 'x1', '0'])]
-    if mnemonic in ('bgt', 'ble', 'bgtu', 'bleu'):
+        return [(Opcode.JALR, ['x0', 'x1', '0'])]
+    if mnemonic in INVERTED_BRANCHES:
         _expect(mnemonic, operands, 3)
-        swapped = {'bgt': 'blt', 'ble': 'bge',
-                   'bgtu': 'bltu', 'bleu': 'bgeu'}[mnemonic]
-        return [(swapped, [operands[1], operands[0], operands[2]])]
+        return [(INVERTED_BRANCHES[mnemonic],
+                 [operands[1], operands[0], operands[2]])]
+    if mnemonic is Opcode.JAL and len(operands) == 1:
+        return [(Opcode.JAL, ['x1', operands[0]])]
     return [(mnemonic, operands)]
 
 
 def _encode(mnemonic, operands, address, labels):
     if mnemonic in encoder.VECTOR_ALU_OPS:
-        if mnemonic in ('vmv.v.i', 'vmv.v.x'):
+        if mnemonic in (Opcode.VMV_V_I, Opcode.VMV_V_X):
             _expect(mnemonic, operands, 2)
             return encoder.encode_vector_alu(mnemonic, operands[0], None,
                                              operands[1])
@@ -174,25 +173,25 @@ def _encode(mnemonic, operands, address, labels):
         return encoder.encode_vector_alu(mnemonic, operands[0], operands[1],
                                          operands[2])
 
-    if mnemonic in ('vle32.v', 'vse32.v'):
+    if mnemonic in (Opcode.VLE32_V, Opcode.VSE32_V):
         _expect(mnemonic, operands, 2)
         offset, base = encoder.memory_operand(operands[1])
-        if mnemonic == 'vle32.v':
+        if mnemonic is Opcode.VLE32_V:
             return encoder.encode_vector_load(operands[0], offset, base)
         return encoder.encode_vector_store(operands[0], offset, base)
 
-    if mnemonic == 'vsetvli':
+    if mnemonic is Opcode.VSETVLI:
         if len(operands) < 4:
             raise SourceError('vsetvli expects rd, rs1 and a vtype')
         return encoder.encode_vsetvli(operands[0], operands[1],
                                       _vtype(operands[2:], mnemonic))
-    if mnemonic == 'vsetivli':
+    if mnemonic is Opcode.VSETIVLI:
         if len(operands) < 4:
             raise SourceError('vsetivli expects rd, AVL and a vtype')
         return encoder.encode_vsetivli(operands[0],
                                        encoder.immediate(operands[1]),
                                        _vtype(operands[2:], mnemonic))
-    if mnemonic == 'vsetvl':
+    if mnemonic is Opcode.VSETVL:
         _expect(mnemonic, operands, 3)
         return encoder.encode_vsetvl(*operands[:3])
 
@@ -231,12 +230,12 @@ def _encode(mnemonic, operands, address, labels):
         return encoder.encode_u(mnemonic, operands[0],
                                 encoder.immediate(operands[1]))
 
-    if mnemonic == 'jal':
+    if mnemonic is Opcode.JAL:
         _expect(mnemonic, operands, 2)
         return encoder.encode_jal(operands[0],
                                   _target(operands[1], labels) - address)
 
-    if mnemonic == 'jalr':
+    if mnemonic is Opcode.JALR:
         if len(operands) == 2:
             offset, base = encoder.memory_operand(operands[1])
             return encoder.encode_jalr(operands[0], base, offset)
@@ -244,11 +243,11 @@ def _encode(mnemonic, operands, address, labels):
         return encoder.encode_jalr(operands[0], operands[1],
                                    encoder.immediate(operands[2]))
 
-    if mnemonic in ('ecall', 'ebreak'):
+    if mnemonic in encoder.SYSTEM_OPS:
         _expect(mnemonic, operands, 0)
         return encoder.encode_system(mnemonic)
 
-    if mnemonic == 'fence':
+    if mnemonic is Opcode.FENCE:
         _expect(mnemonic, operands, 0)
         return 0x0ff0000f
 
@@ -278,11 +277,11 @@ def _vtype(tokens, mnemonic):
 def _load_immediate(rd, value, force_two=False):
     value = _signed32(value)
     if not force_two and -(1 << 11) <= value < (1 << 11):
-        return [('addi', [rd, 'x0', str(value)])]
+        return [(Opcode.ADDI, [rd, 'x0', str(value)])]
     upper = (value + 0x800) >> 12
     lower = value - (upper << 12)
-    return [('lui', [rd, str(upper & 0xfffff)]),
-            ('addi', [rd, rd, str(lower)])]
+    return [(Opcode.LUI, [rd, str(upper & 0xfffff)]),
+            (Opcode.ADDI, [rd, rd, str(lower)])]
 
 
 def _signed32(value):
@@ -307,7 +306,18 @@ def _split_instruction(line):
     parts = line.replace(',', ' ').split()
     if not parts:
         raise SourceError('empty instruction')
-    return parts[0].lower(), parts[1:]
+    return _parse_mnemonic(parts[0]), parts[1:]
+
+
+def _parse_mnemonic(token):
+    token = token.lower()
+    pseudo_mnemonic = pseudo.parse(token)
+    if pseudo_mnemonic is not None:
+        return pseudo_mnemonic
+    try:
+        return Opcode.parse(token)
+    except ValueError:
+        raise SourceError('unsupported instruction %s' % token) from None
 
 
 def _expect(mnemonic, operands, count):

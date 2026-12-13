@@ -1,6 +1,8 @@
 import re
+from enum import Enum, auto
 
 from rv_asm.source import SourceError
+from rv_asm.opcode import Opcode
 
 REGISTERS = {
     'zero': 0, 'ra': 1, 'sp': 2, 'gp': 3, 'tp': 4,
@@ -13,30 +15,53 @@ REGISTERS = {
 REGISTERS.update({'x%d' % index: index for index in range(32)})
 VECTOR_REGISTERS = {'v%d' % index: index for index in range(32)}
 
+
+class VectorForm(Enum):
+    """Operand form of a vector ALU instruction."""
+
+    VV = auto()
+    VX = auto()
+    VI = auto()
+
+
 R_OPS = {
-    'add': (0, 0x00), 'sub': (0, 0x20), 'sll': (1, 0x00),
-    'slt': (2, 0x00), 'sltu': (3, 0x00), 'xor': (4, 0x00),
-    'srl': (5, 0x00), 'sra': (5, 0x20), 'or': (6, 0x00),
-    'and': (7, 0x00),
-    'mul': (0, 0x01), 'mulh': (1, 0x01), 'mulhsu': (2, 0x01),
-    'mulhu': (3, 0x01), 'div': (4, 0x01), 'divu': (5, 0x01),
-    'rem': (6, 0x01), 'remu': (7, 0x01),
+    Opcode.ADD: (0, 0x00), Opcode.SUB: (0, 0x20), Opcode.SLL: (1, 0x00),
+    Opcode.SLT: (2, 0x00), Opcode.SLTU: (3, 0x00), Opcode.XOR: (4, 0x00),
+    Opcode.SRL: (5, 0x00), Opcode.SRA: (5, 0x20), Opcode.OR: (6, 0x00),
+    Opcode.AND: (7, 0x00),
+    Opcode.MUL: (0, 0x01), Opcode.MULH: (1, 0x01),
+    Opcode.MULHSU: (2, 0x01), Opcode.MULHU: (3, 0x01),
+    Opcode.DIV: (4, 0x01), Opcode.DIVU: (5, 0x01),
+    Opcode.REM: (6, 0x01), Opcode.REMU: (7, 0x01),
 }
 I_OPS = {
-    'addi': 0, 'slti': 2, 'sltiu': 3, 'xori': 4, 'ori': 6, 'andi': 7,
+    Opcode.ADDI: 0, Opcode.SLTI: 2, Opcode.SLTIU: 3,
+    Opcode.XORI: 4, Opcode.ORI: 6, Opcode.ANDI: 7,
 }
-SHIFT_OPS = {'slli': (1, 0x00), 'srli': (5, 0x00), 'srai': (5, 0x20)}
-LOAD_OPS = {'lb': 0, 'lh': 1, 'lw': 2, 'lbu': 4, 'lhu': 5}
-STORE_OPS = {'sb': 0, 'sh': 1, 'sw': 2}
-BRANCH_OPS = {'beq': 0, 'bne': 1, 'blt': 4, 'bge': 5, 'bltu': 6, 'bgeu': 7}
-U_OPS = {'lui': 0x37, 'auipc': 0x17}
+SHIFT_OPS = {
+    Opcode.SLLI: (1, 0x00), Opcode.SRLI: (5, 0x00), Opcode.SRAI: (5, 0x20),
+}
+LOAD_OPS = {
+    Opcode.LB: 0, Opcode.LH: 1, Opcode.LW: 2, Opcode.LBU: 4, Opcode.LHU: 5,
+}
+STORE_OPS = {Opcode.SB: 0, Opcode.SH: 1, Opcode.SW: 2}
+BRANCH_OPS = {
+    Opcode.BEQ: 0, Opcode.BNE: 1, Opcode.BLT: 4,
+    Opcode.BGE: 5, Opcode.BLTU: 6, Opcode.BGEU: 7,
+}
+U_OPS = {Opcode.LUI: 0x37, Opcode.AUIPC: 0x17}
+SYSTEM_OPS = {Opcode.ECALL: 0x00000073, Opcode.EBREAK: 0x00100073}
 VECTOR_ALU_OPS = {
-    'vadd.vv': (0x00, 0, 'vv'), 'vadd.vx': (0x00, 4, 'vx'),
-    'vadd.vi': (0x00, 3, 'vi'),
-    'vsub.vv': (0x02, 0, 'vv'), 'vsub.vx': (0x02, 4, 'vx'),
-    'vsub.vi': (0x02, 3, 'vi'),
-    'vmul.vv': (0x25, 2, 'vv'), 'vmul.vx': (0x25, 6, 'vx'),
-    'vmv.v.i': (0x17, 3, 'vi'), 'vmv.v.x': (0x17, 4, 'vx'),
+    Opcode.VADD_VV: (0x00, 0, VectorForm.VV),
+    Opcode.VADD_VX: (0x00, 4, VectorForm.VX),
+    Opcode.VADD_VI: (0x00, 3, VectorForm.VI),
+    Opcode.VSUB_VV: (0x02, 0, VectorForm.VV),
+    Opcode.VSUB_VX: (0x02, 4, VectorForm.VX),
+    Opcode.VSUB_VI: (0x02, 3, VectorForm.VI),
+    Opcode.VMUL_VV: (0x25, 2, VectorForm.VV),
+    Opcode.VMUL_VX: (0x25, 6, VectorForm.VX),
+    Opcode.VMV_V_I: (0x17, 3, VectorForm.VI),
+    Opcode.VMV_V_X: (0x17, 4, VectorForm.VX),
 }
 MEMORY_RE = re.compile(r'^(.*)\(\s*([A-Za-z0-9_.$]+)\s*\)$')
 INTEGER_RE = re.compile(r'^[+-]?(?:0x[0-9a-fA-F]+|\d+)$')
@@ -79,20 +104,20 @@ def encode_vsetvl(rd, rs1, rs2):
             | (register(rd) << 7) | 0x57)
 
 
-def encode_vector_alu(mnemonic, vd, first, second):
-    funct6, funct3, kind = VECTOR_ALU_OPS[mnemonic]
+def encode_vector_alu(opcode, vd, first, second):
+    funct6, funct3, form = VECTOR_ALU_OPS[opcode]
     vd = vector_register(vd)
-    if mnemonic == 'vmv.v.i':
+    if opcode is Opcode.VMV_V_I:
         source = _signed_immediate(second)
         vs2 = 0
-    elif mnemonic == 'vmv.v.x':
+    elif opcode is Opcode.VMV_V_X:
         source = register(second)
         vs2 = 0
     else:
         vs2 = vector_register(first)
-        if kind == 'vv':
+        if form is VectorForm.VV:
             source = vector_register(second)
-        elif kind == 'vx':
+        elif form is VectorForm.VX:
             source = register(second)
         else:
             source = _signed_immediate(second)
@@ -137,32 +162,32 @@ def memory_operand(token):
     return value, match.group(2)
 
 
-def encode_r(mnemonic, rd, rs1, rs2):
-    funct3, funct7 = R_OPS[mnemonic]
+def encode_r(opcode, rd, rs1, rs2):
+    funct3, funct7 = R_OPS[opcode]
     return ((funct7 << 25) | (register(rs2) << 20) | (register(rs1) << 15)
             | (funct3 << 12) | (register(rd) << 7) | 0x33)
 
 
-def encode_i_op(mnemonic, rd, rs1, value):
-    funct3 = I_OPS[mnemonic]
+def encode_i_op(opcode, rd, rs1, value):
+    funct3 = I_OPS[opcode]
     return _i_word(register(rd), funct3, register(rs1), value, 0x13)
 
 
-def encode_shift(mnemonic, rd, rs1, shamt):
-    funct3, funct7 = SHIFT_OPS[mnemonic]
+def encode_shift(opcode, rd, rs1, shamt):
+    funct3, funct7 = SHIFT_OPS[opcode]
     if not 0 <= shamt < 32:
         raise SourceError('shift amount %d out of range' % shamt)
     value = (funct7 << 5) | shamt
     return _i_word(register(rd), funct3, register(rs1), value, 0x13)
 
 
-def encode_load(mnemonic, rd, offset, rs1):
-    return _i_word(register(rd), LOAD_OPS[mnemonic], register(rs1),
+def encode_load(opcode, rd, offset, rs1):
+    return _i_word(register(rd), LOAD_OPS[opcode], register(rs1),
                    offset, 0x03)
 
 
-def encode_store(mnemonic, rs2, offset, rs1):
-    funct3 = STORE_OPS[mnemonic]
+def encode_store(opcode, rs2, offset, rs1):
+    funct3 = STORE_OPS[opcode]
     if not -(1 << 11) <= offset < (1 << 11):
         raise SourceError('store offset %d out of range' % offset)
     value = offset & 0xfff
@@ -171,20 +196,20 @@ def encode_store(mnemonic, rs2, offset, rs1):
             | ((value & 0x1f) << 7) | 0x23)
 
 
-def encode_branch(mnemonic, rs1, rs2, offset):
+def encode_branch(opcode, rs1, rs2, offset):
     if offset % 2 or not -(1 << 12) <= offset < (1 << 12):
         raise SourceError('branch offset %d out of range' % offset)
     value = offset & 0x1fff
     return (((value >> 12) << 31) | (((value >> 5) & 0x3f) << 25)
             | (register(rs2) << 20) | (register(rs1) << 15)
-            | (BRANCH_OPS[mnemonic] << 12)
+            | (BRANCH_OPS[opcode] << 12)
             | (((value >> 1) & 0xf) << 8) | (((value >> 11) & 1) << 7)
             | 0x63)
 
 
-def encode_u(mnemonic, rd, value):
+def encode_u(opcode, rd, value):
     return (((value & 0xfffff) << 12) | (register(rd) << 7)
-            | U_OPS[mnemonic])
+            | U_OPS[opcode])
 
 
 def encode_jal(rd, offset):
@@ -200,8 +225,8 @@ def encode_jalr(rd, rs1, value):
     return _i_word(register(rd), 0, register(rs1), value, 0x67)
 
 
-def encode_system(mnemonic):
-    return {'ecall': 0x00000073, 'ebreak': 0x00100073}[mnemonic]
+def encode_system(opcode):
+    return SYSTEM_OPS[opcode]
 
 
 def _i_word(rd, funct3, rs1, value, opcode):
