@@ -3,7 +3,7 @@ from pathlib import Path
 
 from rv_asm import encoder, pseudo
 from rv_asm.elf import write_elf
-from rv_asm.pseudo import INVERTED_BRANCHES, Pseudo
+from rv_asm.pseudo import INVERTED_BRANCHES, ZERO_BRANCHES, Pseudo
 from rv_asm.source import SourceError, parse_source
 from rv_asm.opcode import Opcode
 
@@ -91,6 +91,10 @@ def _instruction_words(line):
     if mnemonic is Pseudo.LA:
         _expect(mnemonic, operands, 2)
         return 2
+    if mnemonic in (Pseudo.CALL, Pseudo.TAIL):
+        return 2
+    if mnemonic in (Pseudo.SEXT_B, Pseudo.SEXT_H, Pseudo.ZEXT_H):
+        return 2
     return 1
 
 
@@ -158,6 +162,56 @@ def _expand(line, address, labels):
         _expect(mnemonic, operands, 3)
         return [(INVERTED_BRANCHES[mnemonic],
                  [operands[1], operands[0], operands[2]])]
+    if mnemonic in ZERO_BRANCHES:
+        _expect(mnemonic, operands, 2)
+        opcode, register_first = ZERO_BRANCHES[mnemonic]
+        register, label = operands
+        pair = [register, 'x0'] if register_first else ['x0', register]
+        return [(opcode, pair + [label])]
+    if mnemonic is Pseudo.B:
+        _expect(mnemonic, operands, 1)
+        return [(Opcode.JAL, ['x0', operands[0]])]
+    if mnemonic is Pseudo.JR:
+        _expect(mnemonic, operands, 1)
+        return [(Opcode.JALR, ['x0', operands[0], '0'])]
+    if mnemonic is Pseudo.SEQZ:
+        _expect(mnemonic, operands, 2)
+        return [(Opcode.SLTIU, [operands[0], operands[1], '1'])]
+    if mnemonic is Pseudo.SNEZ:
+        _expect(mnemonic, operands, 2)
+        return [(Opcode.SLTU, [operands[0], 'x0', operands[1]])]
+    if mnemonic is Pseudo.SLTZ:
+        _expect(mnemonic, operands, 2)
+        return [(Opcode.SLT, [operands[0], operands[1], 'x0'])]
+    if mnemonic is Pseudo.SGTZ:
+        _expect(mnemonic, operands, 2)
+        return [(Opcode.SLT, [operands[0], 'x0', operands[1]])]
+    if mnemonic in (Pseudo.SGT, Pseudo.SGTU):
+        _expect(mnemonic, operands, 3)
+        opcode = Opcode.SLT if mnemonic is Pseudo.SGT else Opcode.SLTU
+        return [(opcode, [operands[0], operands[2], operands[1]])]
+    if mnemonic is Pseudo.SEXT_B:
+        _expect(mnemonic, operands, 2)
+        return _shift_pair(Opcode.SLLI, Opcode.SRAI, operands, 24)
+    if mnemonic is Pseudo.SEXT_H:
+        _expect(mnemonic, operands, 2)
+        return _shift_pair(Opcode.SLLI, Opcode.SRAI, operands, 16)
+    if mnemonic is Pseudo.ZEXT_B:
+        _expect(mnemonic, operands, 2)
+        return [(Opcode.ANDI, [operands[0], operands[1], '255'])]
+    if mnemonic is Pseudo.ZEXT_H:
+        _expect(mnemonic, operands, 2)
+        return _shift_pair(Opcode.SLLI, Opcode.SRLI, operands, 16)
+    if mnemonic in (Pseudo.CALL, Pseudo.TAIL):
+        _expect(mnemonic, operands, 1)
+        delta = _label(operands[0], labels) - address
+        if not -(1 << 19) <= delta < (1 << 19):
+            raise SourceError('%s target out of range' % mnemonic)
+        upper = (delta + 0x800) >> 12
+        lower = delta - (upper << 12)
+        link = 'x1' if mnemonic is Pseudo.CALL else 'x0'
+        return [(Opcode.AUIPC, ['x6', str(upper)]),
+                (Opcode.JALR, [link, 'x6', str(lower)])]
     if mnemonic is Opcode.JAL and len(operands) == 1:
         return [(Opcode.JAL, ['x1', operands[0]])]
     return [(mnemonic, operands)]
@@ -272,6 +326,12 @@ def _vtype(tokens, mnemonic):
     vta = 1 if 'ta' in flags or 'tu' not in flags else 0
     vma = 1 if 'ma' in flags or 'mu' not in flags else 0
     return (vma << 7) | (vta << 6) | (vsew << 3) | vlmul
+
+
+def _shift_pair(first, second, operands, amount):
+    rd, rs = operands
+    return [(first, [rd, rs, str(amount)]),
+            (second, [rd, rd, str(amount)])]
 
 
 def _load_immediate(rd, value, force_two=False):

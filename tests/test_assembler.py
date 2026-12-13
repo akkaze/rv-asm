@@ -124,6 +124,108 @@ class TestAssembler(unittest.TestCase):
                 verify_elf(output, program)
 
 
+    def test_rars_compare_pseudos(self):
+        source = """
+            .section .text
+        _start:
+            seqz x5, x6
+            snez x5, x6
+            sltz x5, x6
+            sgtz x5, x6
+            sgt x5, x6, x7
+            sgtu x5, x6, x7
+            ebreak
+        """
+        program = assemble_source(source)
+        self.assertEqual(words(program), [
+            0x00133293,
+            0x006032b3,
+            0x000322b3,
+            0x006022b3,
+            0x0063a2b3,
+            0x0063b2b3,
+            0x00100073,
+        ])
+
+    def test_rars_branch_pseudos(self):
+        source = """
+            .section .text
+        _start:
+            beqz x1, target
+            bnez x1, target
+            bltz x1, target
+            bgez x1, target
+            blez x1, target
+            bgtz x1, target
+            b target
+        target:
+            ebreak
+        """
+        program = assemble_source(source)
+        self.assertEqual(words(program), [
+            0x00008e63,
+            0x00009c63,
+            0x0000ca63,
+            0x0000d863,
+            0x00105663,
+            0x00104463,
+            0x0040006f,
+            0x00100073,
+        ])
+
+    def test_rars_extend_pseudos(self):
+        source = """
+            .section .text
+        _start:
+            sext.b x5, x6
+            sext.h x5, x6
+            zext.b x5, x6
+            zext.h x5, x6
+            ebreak
+        """
+        program = assemble_source(source)
+        self.assertEqual(words(program), [
+            0x01831293,
+            0x4182d293,
+            0x01031293,
+            0x4102d293,
+            0x0ff37293,
+            0x01031293,
+            0x0102d293,
+            0x00100073,
+        ])
+
+    def test_rars_call_and_tail(self):
+        source = """
+            .section .text
+        _start:
+            call target
+            tail target
+        target:
+            ebreak
+        """
+        program = assemble_source(source)
+        self.assertEqual(words(program), [
+            0x00000317,
+            0x010300e7,
+            0x00000317,
+            0x00830067,
+            0x00100073,
+        ])
+
+    def test_rars_string_directives(self):
+        source = '''
+            .data
+        msg:
+            .ascii "hi # there\\n"
+            .asciz "ok"
+            .string "x"
+        '''
+        program = assemble_source(source)
+        self.assertEqual(program.data, b'hi # there\nok\x00x\x00')
+        self.assertEqual(program.labels['msg'], 0x20000)
+
+
 def assemble_file_from_source(source, output):
     with tempfile.NamedTemporaryFile('w', suffix='.S', delete=False) as file:
         file.write(source)

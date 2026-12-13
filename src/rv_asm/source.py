@@ -1,9 +1,15 @@
 import re
 from dataclasses import dataclass, field
 
+from rv_asm.directives import (DATA_WIDTHS, IGNORED, STRINGS, Directives)
+
 LABEL_RE = re.compile(r'^\s*([A-Za-z_.$][\w.$]*):\s*(.*)$')
 DIRECTIVE_RE = re.compile(r'^\s*\.([A-Za-z_][\w.]*)\s*(.*)$')
 WORD_RE = re.compile(r'^[+-]?(?:0x[0-9a-fA-F]+|\d+)$')
+ESCAPES = {
+    'n': '\n', 't': '\t', 'r': '\r', '0': '\0',
+    '\\': '\\', '"': '"', "'": "'",
+}
 
 
 class SourceError(ValueError):
@@ -11,7 +17,7 @@ class SourceError(ValueError):
 
 
 @dataclass
-class TextItem:
+class SourceLine:
     kind: str
     value: object
     line: int
@@ -44,7 +50,7 @@ def parse_source(source):
                                       % (line_number, name))
                 parsed.data_labels[name] = len(parsed.data)
             else:
-                parsed.text.append(TextItem('label', name, line_number))
+                parsed.text.append(SourceLine('label', name, line_number))
             line = label.group(2).strip()
             if not line:
                 continue
@@ -57,24 +63,31 @@ def parse_source(source):
         if section != 'text':
             raise SourceError('line %d: instruction outside .text section'
                               % line_number)
-        parsed.text.append(TextItem('instruction', line, line_number))
+        parsed.text.append(SourceLine('instruction', line, line_number))
     return parsed
 
 
 def _directive(parsed, section, name, arguments, line_number):
-    if name in ('text', 'section'):
+    directive = Directives.parse(name)
+    if directive is None:
+        raise SourceError('line %d: unsupported directive .%s'
+                          % (line_number, name))
+
+    if directive is Directives.TEXT:
+        return 'text'
+    if directive is Directives.DATA:
+        return 'data'
+    if directive is Directives.SECTION:
         target = arguments.split(',')[0].strip()
-        if name == 'text' or target in ('.text', 'text'):
+        if target in ('.text', 'text'):
             return 'text'
         if target in ('.data', 'data', '.sdata', '.sbss', '.bss'):
             return 'data'
         raise SourceError('line %d: unsupported section %s'
                           % (line_number, target))
-    if name == 'data':
-        return 'data'
-    if name in ('globl', 'global', 'type', 'size', 'option', 'attribute'):
+    if directive in IGNORED:
         return section
-    if name in ('align', 'p2align'):
+    if directive in (Directives.ALIGN, Directives.P2ALIGN):
         if not arguments:
             raise SourceError('line %d: .%s requires an argument'
                               % (line_number, name))
@@ -83,23 +96,35 @@ def _directive(parsed, section, name, arguments, line_number):
             raise SourceError('line %d: negative alignment' % line_number)
         alignment = 1 << exponent
         if section == 'text':
-            parsed.text.append(TextItem('align', alignment, line_number))
+            parsed.text.append(SourceLine('align', alignment, line_number))
         else:
             while len(parsed.data) % alignment:
                 parsed.data.append(0)
         return section
-    if name in ('word', 'half', 'byte', 'short', 'zero', 'space'):
+    if directive in STRINGS:
         if section != 'data':
             raise SourceError('line %d: .%s outside .data section'
                               % (line_number, name))
-        if name in ('zero', 'space'):
-            count = _parse_integer(arguments)
-            if count < 0:
-                raise SourceError('line %d: negative .%s size'
-                                  % (line_number, name))
-            parsed.data.extend(b'\x00' * count)
-            return section
-        width = {'byte': 1, 'half': 2, 'short': 2, 'word': 4}[name]
+        parsed.data.extend(_string_literal(arguments, line_number)
+                           .encode('utf-8'))
+        if directive is not Directives.ASCII:
+            parsed.data.append(0)
+        return section
+    if directive in (Directives.ZERO, Directives.SPACE):
+        if section != 'data':
+            raise SourceError('line %d: .%s outside .data section'
+                              % (line_number, name))
+        count = _parse_integer(arguments)
+        if count < 0:
+            raise SourceError('line %d: negative .%s size'
+                              % (line_number, name))
+        parsed.data.extend(b'\x00' * count)
+        return section
+    if directive in DATA_WIDTHS:
+        if section != 'data':
+            raise SourceError('line %d: .%s outside .data section'
+                              % (line_number, name))
+        width = DATA_WIDTHS[directive]
         for value in _split_values(arguments, line_number):
             value = _parse_integer(value)
             if not -(1 << (8 * width - 1)) <= value < (1 << (8 * width)):
@@ -110,6 +135,34 @@ def _directive(parsed, section, name, arguments, line_number):
         return section
     raise SourceError('line %d: unsupported directive .%s'
                       % (line_number, name))
+
+
+def _string_literal(arguments, line_number):
+    arguments = arguments.strip()
+    if not arguments.startswith('"'):
+        raise SourceError('line %d: expected a quoted string' % line_number)
+    characters = []
+    index = 1
+    while index < len(arguments):
+        character = arguments[index]
+        if character == '"':
+            if arguments[index + 1:].strip():
+                raise SourceError('line %d: text after string literal'
+                                  % line_number)
+            return ''.join(characters)
+        if character == '\\':
+            index += 1
+            if index == len(arguments):
+                break
+            escape = arguments[index]
+            if escape not in ESCAPES:
+                raise SourceError('line %d: unsupported escape \\%s'
+                                  % (line_number, escape))
+            characters.append(ESCAPES[escape])
+        else:
+            characters.append(character)
+        index += 1
+    raise SourceError('line %d: unterminated string literal' % line_number)
 
 
 def _split_values(arguments, line_number):
@@ -131,8 +184,30 @@ def _parse_integer(token):
 
 
 def _strip_comment(line):
-    for marker in ('#', '//'):
-        position = line.find(marker)
-        if position >= 0:
-            line = line[:position]
-    return line.strip()
+    """Remove comments while preserving # and // inside string literals."""
+    characters = []
+    quoted = False
+    escaped = False
+    index = 0
+    while index < len(line):
+        character = line[index]
+        if quoted:
+            characters.append(character)
+            if escaped:
+                escaped = False
+            elif character == '\\':
+                escaped = True
+            elif character == '"':
+                quoted = False
+            index += 1
+            continue
+        if character == '"':
+            quoted = True
+            characters.append(character)
+            index += 1
+            continue
+        if character == '#' or line[index:index + 2] == '//':
+            break
+        characters.append(character)
+        index += 1
+    return ''.join(characters).strip()
